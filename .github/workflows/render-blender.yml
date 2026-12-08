@@ -1,0 +1,148 @@
+# Render de animação Blender no GitHub Actions, dividido em vários jobs em paralelo.
+name: render-blender
+
+on:
+  workflow_dispatch:
+    inputs:
+      script:
+        description: "Script .py da cena (na raiz do repositório)"
+        default: "teste-cubo.py"
+      inicio:
+        description: "Primeiro quadro"
+        default: "1"
+      fim:
+        description: "Último quadro"
+        default: "60"
+      jobs:
+        description: "Jobs em paralelo (1 a 20)"
+        default: "4"
+      motor:
+        description: "BLENDER_WORKBENCH, BLENDER_EEVEE, BLENDER_EEVEE_NEXT ou CYCLES (vazio = o do script)"
+        default: "BLENDER_WORKBENCH"
+      largura:
+        description: "Largura"
+        default: "1080"
+      altura:
+        description: "Altura"
+        default: "1920"
+      fps:
+        description: "Quadros por segundo"
+        default: "30"
+      amostras:
+        description: "Amostras por quadro (menos = mais rápido)"
+        default: "16"
+      folha_a_cada:
+        description: "Folha de contato: 1 quadro a cada N"
+        default: "30"
+      blender_url:
+        description: "Opcional: link .tar.xz do Blender (vazio = instala pelo snap, versão mais recente)"
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  plano:
+    runs-on: ubuntu-latest
+    outputs:
+      matriz: ${{ steps.p.outputs.matriz }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: p
+        shell: bash
+        run: python3 plano.py "${{ inputs.inicio }}" "${{ inputs.fim }}" "${{ inputs.jobs }}" | tee -a "$GITHUB_OUTPUT"
+
+  render:
+    needs: plano
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.plano.outputs.matriz) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar Blender
+        shell: bash
+        env:
+          URL: ${{ inputs.blender_url }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb libxi6 libxrender1 libxkbcommon0 libsm6 libgl1 libxxf86vm1 libxfixes3 libegl1 > /dev/null
+          if [ -n "$URL" ]; then
+            curl -fL "$URL" -o blender.tar.xz
+            mkdir blender-bin && tar -xf blender.tar.xz -C blender-bin --strip-components=1
+            echo "BLENDER=$PWD/blender-bin/blender" >> "$GITHUB_ENV"
+          else
+            sudo snap install blender --classic
+            echo "BLENDER=/snap/bin/blender" >> "$GITHUB_ENV"
+          fi
+
+      - name: Renderizar quadros ${{ matrix.a }} a ${{ matrix.b }}
+        shell: bash
+        env:
+          MOTOR: ${{ inputs.motor }}
+          LARGURA: ${{ inputs.largura }}
+          ALTURA: ${{ inputs.altura }}
+          FPS: ${{ inputs.fps }}
+          AMOSTRAS: ${{ inputs.amostras }}
+        run: |
+          mkdir -p frames
+          INICIO=$(date +%s)
+          xvfb-run -a "$BLENDER" -b --factory-startup \
+            -P "${{ inputs.script }}" -P ajustes.py \
+            -o "$PWD/frames/f_####" -F PNG \
+            -s ${{ matrix.a }} -e ${{ matrix.b }} -a 2>&1 | tail -n 60
+          FIM=$(date +%s)
+          ESPERADOS=$(( ${{ matrix.b }} - ${{ matrix.a }} + 1 ))
+          FEITOS=$(ls frames/f_*.png 2>/dev/null | wc -l)
+          echo "quadros: $FEITOS de $ESPERADOS em $(( FIM - INICIO )) s"
+          test "$FEITOS" = "$ESPERADOS"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quadros-${{ matrix.i }}
+          path: frames/
+          retention-days: 1
+
+  montar:
+    needs: render
+    if: ${{ needs.render.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: quadros-*
+          merge-multiple: true
+          path: frames
+
+      - name: Montar vídeo e folhas de contato
+        shell: bash
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg > /dev/null
+          ls frames | wc -l
+          ffmpeg -y -loglevel error -framerate "${{ inputs.fps }}" -start_number "${{ inputs.inicio }}" \
+            -i frames/f_%04d.png -c:v libx264 -pix_fmt yuv420p -crf 18 video.mp4
+          ffmpeg -y -loglevel error -framerate "${{ inputs.fps }}" -start_number "${{ inputs.inicio }}" \
+            -i frames/f_%04d.png \
+            -vf "select='not(mod(n\,${{ inputs.folha_a_cada }}))',scale=360:-1,tile=3x2" -fps_mode vfr folha_%03d.png
+          ls -la video.mp4 folha_*.png
+
+      - name: Publicar (Release com links públicos)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="render-${{ github.run_number }}"
+          gh release create "$TAG" video.mp4 folha_*.png \
+            --repo "${{ github.repository }}" \
+            --title "Render $TAG" \
+            --notes "Script: ${{ inputs.script }} · quadros ${{ inputs.inicio }}-${{ inputs.fim }} · motor ${{ inputs.motor }}"
+          {
+            echo "## Render pronto"
+            echo "Vídeo: https://github.com/${{ github.repository }}/releases/download/$TAG/video.mp4"
+            for f in folha_*.png; do
+              echo "- https://github.com/${{ github.repository }}/releases/download/$TAG/$f"
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY"
